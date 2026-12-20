@@ -523,9 +523,10 @@ static void tr_pick(void) {
             unsigned long sz;
             if (!CFStringGetCString(CFArrayGetValueAtIndex(pl, i), c, sizeof c, kCFStringEncodingUTF8)) continue;
             if (!strncmp(c, "en", 2)) break;
-            if (tr_section(c, &sz)) { strlcpy(code, c, sizeof code); break; }
-            char *dash = strchr(c, '-');
-            if (dash) { *dash = 0; if (tr_section(c, &sz)) { strlcpy(code, c, sizeof code); break; } }
+            // drop subtags from the end: zh-Hant-TW → zh-Hant → zh
+            bool hit = false;
+            for (char *dash; !(hit = tr_section(c, &sz) != NULL) && (dash = strrchr(c, '-'));) *dash = 0;
+            if (hit) { strlcpy(code, c, sizeof code); break; }
         }
         if (pl) CFRelease(pl);
     }

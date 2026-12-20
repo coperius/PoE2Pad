@@ -157,7 +157,7 @@ scheme switches, controller connections and network errors.
   first record of each launch the library writes a line with the launch date and time (`=== 2026-12-16 10:33:05 ===`).
   At load `log_trim` removes from the file everything before the first such line of the last 7 days.
 - **Language.** The one selected in the PoE2Pad menu “Language”; with “System”, the system language if there is a
-  translation for it (currently Russian), otherwise English. The library re-reads the preference every 60 frames (about once a
+  translation for it (currently Russian and Traditional Chinese), otherwise English. The library re-reads the preference every 60 frames (about once a
   second), so the language changes at once.
 - **Translations.** Log messages in the code are English and double as keys (`tr("…")`). The translations are in
   `lang/<code>.lproj/Localizable.strings`, next to the app's strings; `build.sh` embeds each file into the library as

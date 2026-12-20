@@ -869,7 +869,7 @@ final class Pad: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let lsub = NSMenu()
         let codes = Bundle.main.localizations.filter { $0 != "Base" }
         func native(_ c: String) -> String {
-            Locale(identifier: c).localizedString(forLanguageCode: c)?.capitalized(with: Locale(identifier: c)) ?? c
+            Locale(identifier: c).localizedString(forIdentifier: c)?.capitalized(with: Locale(identifier: c)) ?? c
         }
         let entries: [(String?, String)] = [(nil, "System")] + codes.map { (Optional($0), native($0)) }.sorted { $0.1 < $1.1 }
         for (code, name) in entries {
