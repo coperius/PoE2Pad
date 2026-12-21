@@ -1187,6 +1187,8 @@ static uint64_t guarded(uint64_t (*fn)(uint8_t *, void *, float), uint8_t *gs, v
 static void *mouse_gs;  // world where the mouse scheme was built once at entry in mode 2
 // A scheme rebuild writes the input mode to the setting: marked as the library's own write (h_setting).
 static void set_scheme(uint8_t *gs, int scheme) {
+    // The ready flag sampled earlier this frame belongs to the previous UI.
+    world_ui_ready = false;
     switching = true;
     ((uint64_t (*)(uint8_t *, int))G(SET_UI_SCHEME))(gs, scheme);
     switching = false;
