@@ -79,11 +79,16 @@ Connect the controller and start the game. The input method is chosen in the gam
 Controller, Click to Move or WASD. Choosing, Save and Cancel work as usual. With the controller chosen, the same options page
 shows the game's controller options: Controller Deadzone Size, Item Snapping, Navigation Speed.
 
-The controller works everywhere: in the menus, on character selection, when entering the world and when moving between
-areas. While the controller is chosen, the mouse pointer is hidden and the mouse and trackpad do nothing in the game
-(this can be changed in the menu, "Cursor in Controller Mode"); to go back to the mouse, choose another input method in
-the game options. If a menu or a window is open over the world at that moment, the input method changes once it is
-closed. If the controller disconnects or runs out of battery, a single-player game moves to another connected
+The controller works in menus, at character selection and in the world. By default, controller mode hides the cursor.
+You can change this in the PoE2Pad menu under “Cursor in Controller Mode”.
+
+With automatic input switching enabled in the game options, press a controller button or move a stick past halfway
+to switch to the controller during solo play. To return to your last keyboard mode, move or click the mouse or press
+WASD, Q, E, R, T or 1–5. Close menus and chat first. The first input may only switch modes.
+
+You can still choose an input method manually. If a panel is open, the change takes effect when you close it.
+
+If the controller disconnects or runs out of battery, a single-player game moves to another connected
 controller. If there is no other controller, the game setting “Auto Log Out” (the “Game” tab, “Controller” section)
 decides: when it is on, the game returns to the main menu; when it is off, a single-player game moves to the mouse and
 returns to the controller when it reconnects, and in co-op the game waits for the controller in its waiting window.

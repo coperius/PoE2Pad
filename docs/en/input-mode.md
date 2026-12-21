@@ -83,9 +83,8 @@ The library itself reads the setting as stored: `setting_mode` calls `CFG_GET`, 
 
 ### Library modes
 
-- `pad_mode` is the selected mode: controller or mouse. Its initial value is the mode at game start; after that only
-  the choice in the game options changes it. The library writes the value of `pad_mode` to the `gamepadMode`
-  preference, where the app reads it.
+- `pad_mode` starts with the launch preference. The game options and automatic switching can change it.
+  The library writes the current mode to `gamepadMode` for the app.
 - `kb_mode` is the input mode the game returns to when controller mode is disabled: 1 or 4.
 
 ### Input handler
