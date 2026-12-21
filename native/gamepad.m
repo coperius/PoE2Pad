@@ -52,6 +52,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <wchar.h>
+#include "input_switch.h"
 
 // ---------- Addresses: found at load by signature (resolver.h, sigs_gen.h), unslid ----------
 #define MGR_SINGLETON RES[SY_MGR_SINGLETON]  // input system singleton; holds the controller manager
@@ -220,6 +221,7 @@ static void crash_hook_once(void) {
 #define PAD_MAX 4
 typedef struct {
     void *gc;          // GCController (unretained, compared only); NULL for the HID fallback
+    bool stick_held[2];
     uint8_t snap[28];  // last state in the engine format
     int type;          // button icons: 1 Xbox, 2 PlayStation
     double last;       // time of the last input, to pick player 0's controller
@@ -237,6 +239,7 @@ static _Atomic uint32_t p0_dev, p1_dev;  // players' controllers as of the last 
 // One player moves to another controller (switch_controller): player 0 gets it in the step (set on the main thread).
 static _Atomic uint32_t switch_to;
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic enum input_request requested_input;
 static _Atomic bool present;      // at least one controller is connected
 static _Atomic bool exposed;      // the game sees the controllers (set on the main thread)
 static _Atomic bool gc_pro;          // GameController reports a Pro Controller
@@ -286,6 +289,7 @@ static void store(void *gc, const uint8_t s[28]) {  // the state of the controll
     os_unfair_lock_lock(&lock);
     for (int i = 0; i < PAD_MAX; i++) {
         if (!pad[i].live || pad[i].held || pad[i].gc != gc) continue;
+        if (pad_edge(pad[i].snap, s, pad[i].stick_held)) atomic_store(&requested_input, INPUT_PAD);
         memcpy(pad[i].snap, s, 28);
         if (any_input(s)) pad[i].last = CFAbsoluteTimeGetCurrent();
     }
@@ -456,7 +460,7 @@ static uint8_t snap_b0_any(void) {  // byte 0 of the state (D-pad, Start, Back, 
 }
 
 // ---------- Controller mode ----------
-// PoE2Pad sets the mode at game start (startGamepad in the local.poe2pad domain). After that only the game options
+// PoE2Pad sets the mode at game start (startGamepad in the local.poe2pad domain). After that the game options and local input
 // change it (h_setting). The selected mode is written to gamepadMode for the app to show.
 static _Atomic bool pad_mode = true;
 
@@ -978,6 +982,27 @@ static void player_mode(uint8_t mode) {
 // world with two local players (local co-op): then the step is made from [13] (h_pad_auto), and the original [10],
 // which the game does not call then, is not called either.
 static uint64_t kb_mode = 1;  // mode to return to from the controller (1 mouse or 4 WASD)
+static bool automatic_switching(void);
+static bool world_ui_ready;
+
+// Input callbacks only express intent. Use the normal multi-frame switch on the main thread.
+// Consume even blocked requests so closing chat, a menu or an inventory never replays input.
+static void switch_from_input(void *self, bool single, bool settled, double now) {
+    static double last;
+    enum input_request request = atomic_exchange(&requested_input, INPUT_NONE);
+    bool on_pad = atomic_load(&pad_mode);
+    if (request == INPUT_NONE || on_pad == (request == INPUT_PAD) || !single || !settled ||
+        !atomic_load(&present) || !world_ui_ready || mouse_pending || p1_id()) return;
+    bool stable = on_pad ? (pad_scheme_gs && visible() && get_mode() == 2 && live_id(p0_id()))
+                         : (!pad_scheme_gs && !atomic_load(&exposed) && !announced && get_mode() != 2);
+    if (!stable || !should_switch(request, on_pad, automatic_switching(), single, NSApp.isActive,
+                                  settled, overlay_open() || !game_allows_switch(self), now - last)) return;
+    last = now;
+    atomic_store(&pad_mode, !on_pad);
+    write_pref(!on_pad);
+    say("Automatic input switch: %s", on_pad ? "keyboard and mouse" : "controller");
+}
+
 static uint64_t pad_step(void *self, uint64_t site, bool coop) {
 #define ORIG10() (coop ? 0 : ((uint64_t (*)(void *))G(TO_PAD_FN))(self))
     // Call site: the world, a menu (login, character selection) or elsewhere (e.g. loading). Elsewhere nothing is
@@ -992,6 +1017,8 @@ static uint64_t pad_step(void *self, uint64_t site, bool coop) {
         // The game setting may still hold "gamepad" from the previous run. If the start mode is mouse, the mouse
         // mode is written so that the options list shows it; with the controller, set_mode writes it on turn-on.
         game_running = true;
+        int previous = setting_mode(L"last_selected_KBM_input_mode");
+        if (previous == 1 || previous == 4) kb_mode = previous;
         atomic_store(&input_setting, setting_mode(L"user_input_mode"));
         if (!atomic_load(&pad_mode) && setting_mode(L"user_input_mode") == 2) {
             switching = true;
@@ -1009,6 +1036,7 @@ static uint64_t pad_step(void *self, uint64_t site, bool coop) {
     if (menu || first) world_ready = false;
     if (menu) { ingame_since = 0; pad_scheme_gs = NULL; mouse_pending = NULL; entry_state = 0; }  // the in-game state is gone
     else if (ingame && ingame_since == 0) ingame_since = now;
+    switch_from_input(self, ingame && !coop, ingame && now - ingame_since > SETTLE_S, now);
     // Local co-op stays on the controller even with every controller disconnected (the game allows no other input mode
     // with two players): the players wait for their controllers in the game's prompts.
     bool on = atomic_load(&pad_mode) && (atomic_load(&present) || p1_id());
@@ -1206,6 +1234,7 @@ static uint64_t h_ingame_update(uint8_t *gs, void *a2, float dt) {
     bool pad = world_ready && m2 && atomic_load(&pad_mode);
     bool ours = pad_scheme_gs == gs;
     upd_gs = gs;
+    world_ui_ready = *(gs + OFF_WORLD_UI_READY) != 0;
     if (!m2 && mouse_gs == gs) mouse_gs = NULL;
     if (mouse_pending == gs && *(gs + OFF_WORLD_UI_READY)) { mouse_pending = NULL; say(tr("UI scheme: mouse built")); }
     // Mode 2 in a world that is not ready (entered from a menu on the controller): the original check would rebuild
@@ -1603,6 +1632,7 @@ static void h_setting(void *self, void *cfg, const wchar_t *sec, uint64_t sec_n,
     // The setting is the source of the player's choice: the options list, "Cancel" (back to the snapshot), "Save".
     // "gamepad" turns controller mode on, mouse and WASD turn it off; h_to_pad does the switch.
     if (input_mode && !switching && game_running) {
+        atomic_store(&requested_input, INPUT_NONE);
         int m = setting_mode(L"user_input_mode");
         if (m == 2 && !atomic_load(&pad_mode)) {
             atomic_store(&pad_mode, true); write_pref(true);
@@ -1667,8 +1697,8 @@ static bool wstr_eq(const wstr_t *a, const wstr_t *b) {
 }
 // CFG_GET result; st: 0 found, 2 missing.
 typedef struct { uint32_t st, pad; wstr_t s; } cfg_val_t;
-// key: L"user_input_mode" or L"last_selected_KBM_input_mode" (GENERAL section).
-static int setting_mode(const wchar_t *key) {  // 2 gamepad, 1 mouse, 4 WASD, 0 missing or unreadable
+// Read a GENERAL value with the same ownership rules for input mode and auto switching.
+static int input_value(const wchar_t *key, bool *enabled) {
     void *cfg = *(void **)((uint8_t *)((void *(*)(void))G(SETTINGS))() + OFF_SETTINGS_CONFIG);
     if (!cfg) return 0;
     cfg_val_t r = ((cfg_val_t (*)(void *, const wchar_t *, uint64_t, const wchar_t *, uint64_t))G(CFG_GET))(cfg, L"GENERAL", 7,
@@ -1678,12 +1708,19 @@ static int setting_mode(const wchar_t *key) {  // 2 gamepad, 1 mouse, 4 WASD, 0 
     const wchar_t *p = lng ? (const wchar_t *)r.s.w[0] : (const wchar_t *)&r.s;
     int m = 0;
     if (r.st == 0) {
-        if (n == 7 && !wmemcmp(p, L"gamepad", 7)) m = 2;
+        if (enabled) *enabled = n == 4 && !wmemcmp(p, L"true", 4);
+        else if (n == 7 && !wmemcmp(p, L"gamepad", 7)) m = 2;
         else if (n == 18 && !wmemcmp(p, L"mouse_and_keyboard", 18)) m = 1;
         else if (n == 4 && !wmemcmp(p, L"wasd", 4)) m = 4;
     }
     wstr_free(&r.s);
     return m;
+}
+static int setting_mode(const wchar_t *key) { return input_value(key, NULL); }
+static bool automatic_switching(void) {
+    bool enabled = false;
+    input_value(L"auto_input_method_switching", &enabled);
+    return enabled;
 }
 typedef uint64_t (*add_item_t)(uint8_t *, const wstr_t *, value_t *, uint64_t, uint64_t);
 static void *opt_dropdown;     // the input method dropdown with the added item (pointer comparison only)
@@ -1900,6 +1937,19 @@ __attribute__((constructor)) static void start(void) {
         rescan();
         hid_start();
         players_start();
+        // Only gameplay keys in this app. Leave chat, navigation and macOS shortcuts alone.
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+            if (NSApp.isActive && !e.isARepeat && !(e.modifierFlags & (NSEventModifierFlagCommand |
+                NSEventModifierFlagControl | NSEventModifierFlagOption))) {
+                switch (e.keyCode) {
+                    case 0: case 1: case 2: case 13:  // A S D W
+                    case 12: case 14: case 15: case 17:  // Q E R T
+                    case 18: case 19: case 20: case 21: case 23:  // 1–5
+                        atomic_store(&requested_input, INPUT_KBM);
+                }
+            }
+            return e;
+        }];
         // In controller mode with the cursor hidden for good, mouse and trackpad events are dropped: otherwise the
         // game highlights elements under the hidden cursor. With the other settings they pass and show the cursor.
         [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged |
@@ -1909,6 +1959,10 @@ __attribute__((constructor)) static void start(void) {
                                               handler:^NSEvent *(NSEvent *e) {
             mouse_at = NSProcessInfo.processInfo.systemUptime;  // in mouse mode too: a switch by mouse keeps the cursor
             if (!game_on_pad() || !NSApp.isActive) return e;
+            if (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown ||
+                e.type == NSEventTypeOtherMouseDown ||
+                (e.type == NSEventTypeMouseMoved && mouse_motion(e.deltaX, e.deltaY, mouse_at)))
+                atomic_store(&requested_input, INPUT_KBM);
             if (atomic_load(&cursor_pref) == CURSOR_HIDE) return nil;
             cursor_tick();
             return e;
