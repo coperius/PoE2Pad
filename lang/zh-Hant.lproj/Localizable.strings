@@ -83,6 +83,9 @@
 "controller" = "控制器";
 "controller assigned to the player" = "控制器已指派給玩家";
 "controller found via HID (GameController does not report it)" = "透過 HID 找到控制器（GameController 未回報）";
+"using Steam's virtual gamepad (no controller reported by GameController)" = "使用 Steam 虛擬遊戲手把（GameController 未回報任何控制器）";
+"Steam virtual gamepad connected (open 0x%x)" = "Steam 虛擬遊戲手把已連接（open 0x%x）";
+"Steam virtual gamepad disconnected" = "Steam 虛擬遊戲手把已中斷連線";
 "controller hidden from the game" = "控制器已對遊戲隱藏";
 "controller manager" = "控制器管理器";
 "controller shown to the game" = "控制器已對遊戲顯示";

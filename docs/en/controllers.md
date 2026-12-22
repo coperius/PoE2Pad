@@ -46,6 +46,15 @@ After the Mac wakes from sleep, `GameController` sometimes does not report a rec
 Controller. The library then parses its HID reports itself (`hid_report`) until the Pro Controller appears in
 `GameController`, including when other controllers are connected. The fallback works for this model only.
 
+## Steam virtual gamepad fallback
+
+Some controllers are not reported by `GameController` at all. Tested case: a GameSir T4n Lite on its 2.4 GHz receiver,
+which macOS sees as a wired Xbox 360 pad (vendor `0x3537`, product `0x1040`). With Steam Input enabled for the game
+and the game started from Steam, Steam publishes a virtual Xbox 360 gamepad (`0x045E:0x028E`, transport `Virtual`).
+The library parses its XInput-style reports (`steam_report`) while no controller is reported by `GameController`;
+physical Xbox 360 pads are not matched. The vertical stick axes arrive inverted and are flipped. One player only:
+several virtual gamepads are not told apart. Button icons are Xbox.
+
 ## Controller manager
 
 The manager is an object inside the game's input system: `MGR_SINGLETON` returns the input system, and the pointer to
