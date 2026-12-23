@@ -197,7 +197,7 @@ def bl_target(addr):
     if imm & 0x02000000: imm -= 0x04000000
     return addr + imm * 4
 
-def callers_of(targets, limit=24):
+def callers_of(targets):
     """For each target, the B/BL sites that branch to it from other functions (by ascending address)."""
     res = {t: [] for t in targets}
     for i, w in enumerate(text):
@@ -206,7 +206,7 @@ def callers_of(targets, limit=24):
         if imm & 0x02000000: imm -= 0x04000000
         pc = taddr + 4 * i
         t = pc + imm * 4
-        if t in res and len(res[t]) < limit:
+        if t in res:
             st, sz = func_of(pc)
             if st != t: res[t].append({"call": pc, "start": st, "size": sz})
     return res
@@ -232,7 +232,8 @@ for s in syms:
     else:
         report.append("not unique: %s (size %d, matches %s)" % (s["name"], s["size"], len(sg["matches"]) if sg else "no anchor word"))
 
-# 2) BL/B target from a unique anchor function (any caller can be the anchor, not only functions from spec)
+# 2) BL/B target from a unique anchor function. Any caller can be the anchor, but functions from spec are tried first
+# (without them the library does not work anyway), then the smallest: a large function is more likely to change.
 anchors = {}   # function start -> index of the anchor symbol
 def anchor_for(start, size):
     if start in anchors: return anchors[start]
@@ -246,9 +247,10 @@ def anchor_for(start, size):
     return None
 
 pending = [s for s in syms if s["method"] is None]
+spec_starts = set(spec["FUNCS"].values())
 calls = callers_of([s["old"] for s in pending]) if pending else {}
 for s in pending:
-    for c in calls[s["old"]]:
+    for c in sorted(calls[s["old"]], key=lambda c: (c["start"] not in spec_starts, c["size"])):
         if bl_target(c["call"]) != s["old"]: continue
         ai = anchor_for(c["start"], c["size"])
         if ai is None: continue
