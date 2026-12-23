@@ -83,6 +83,9 @@
 "controller" = "контроллер";
 "controller assigned to the player" = "контроллер закреплён за игроком";
 "controller found via HID (GameController does not report it)" = "контроллер найден по HID (GameController его не отдаёт)";
+"using Steam's virtual gamepad (no controller reported by GameController)" = "используется виртуальный геймпад Steam (GameController не сообщает ни об одном контроллере)";
+"Steam virtual gamepad connected (open 0x%x)" = "виртуальный геймпад Steam подключён (open 0x%x)";
+"Steam virtual gamepad disconnected" = "виртуальный геймпад Steam отключён";
 "controller hidden from the game" = "контроллер отключён для игры";
 "controller manager" = "менеджер геймпадов";
 "controller shown to the game" = "контроллер подключён для игры";

@@ -224,6 +224,7 @@ typedef struct {
     int type;          // button icons: 1 Xbox, 2 PlayStation
     double last;       // time of the last input, to pick player 0's controller
     bool live;
+    bool steam;        // the HID fallback reading Steam's virtual gamepad
     // Disconnected, but still player 0's while another controller is there to move player 0 to: shown to the game with no
     // input until the step has moved player 0. In the world the game logs out as soon as a player's controller is missing
     // (auto_logout_on_controller_disconnect), before the library's step in the same frame could react. With no other
@@ -241,6 +242,7 @@ static _Atomic bool present;      // at least one controller is connected
 static _Atomic bool exposed;      // the game sees the controllers (set on the main thread)
 static _Atomic bool gc_pro;          // GameController reports a Pro Controller
 static _Atomic bool hid_present;     // the Pro Controller's HID device is present (fallback)
+static _Atomic bool steam_present;   // Steam's virtual gamepad is present (fallback)
 
 static float axis(float v) { return (v > DEAD || v < -DEAD) ? (v > 1 ? 1 : v < -1 ? -1 : v) : 0; }
 
@@ -285,7 +287,7 @@ static bool any_input(const uint8_t s[28]) {
 static void store(void *gc, const uint8_t s[28]) {  // the state of the controller gc (NULL: the HID fallback)
     os_unfair_lock_lock(&lock);
     for (int i = 0; i < PAD_MAX; i++) {
-        if (!pad[i].live || pad[i].held || pad[i].gc != gc) continue;
+        if (!pad[i].live || pad[i].held || pad[i].steam || pad[i].gc != gc) continue;
         memcpy(pad[i].snap, s, 28);
         if (any_input(s)) pad[i].last = CFAbsoluteTimeGetCurrent();
     }
@@ -320,6 +322,8 @@ static void rescan(void) {
         pro |= [c.productCategory containsString:@"Pro Controller"];
     }
     bool hid = !pro && now.count < PAD_MAX && atomic_load(&hid_present);
+    // Steam's virtual gamepad mirrors a physical controller, so it is used only when nothing else reports one.
+    bool steam = !hid && !now.count && atomic_load(&steam_present);
     atomic_store(&gc_pro, pro);
     pad_t gone[PAD_MAX];
     int ngone = 0;
@@ -327,7 +331,7 @@ static void rescan(void) {
     os_unfair_lock_lock(&lock);
     for (int i = 0; i < PAD_MAX; i++) {
         if (!pad[i].live || pad[i].held) continue;
-        bool keep = !pad[i].gc && hid;
+        bool keep = !pad[i].gc && (pad[i].steam ? steam : hid);
         for (GCController *c in now) keep |= pad[i].gc == (__bridge void *)c;  // raw pointers: the old object may be freed
         if (keep) continue;
         gone[ngone++] = pad[i];
@@ -362,6 +366,17 @@ static void rescan(void) {
             hid_new = true;
         }
     }
+    bool steam_new = false;
+    if (steam) {
+        bool known = false;
+        for (int i = 0; i < PAD_MAX; i++) known |= pad[i].live && !pad[i].held && pad[i].steam;
+        int i = known ? -1 : free_slot("Steam Virtual Gamepad");
+        if (i >= 0) {
+            pad[i] = (pad_t){.live = true, .type = 1, .steam = true};
+            snprintf(pad[i].name, sizeof pad[i].name, "Steam Virtual Gamepad (HID)");
+            steam_new = true;
+        }
+    }
     for (int i = 0; i < PAD_MAX; i++) {  // a held controller needs another one for player 0 (not player 1's)
         if (!pad[i].held) continue;
         bool other = false;
@@ -380,6 +395,7 @@ static void rescan(void) {
         refresh(c.extendedGamepad);
     }
     if (hid_new) say(tr("controller found via HID (GameController does not report it)"));
+    if (steam_new) say(tr("using Steam's virtual gamepad (no controller reported by GameController)"));
     if (!any) say(tr("no controller found"));
 }
 
@@ -453,6 +469,57 @@ static uint8_t snap_b0_any(void) {  // byte 0 of the state (D-pad, Start, Back, 
     for (int i = 0; i < PAD_MAX; i++) if (pad[i].live) b |= pad[i].snap[0];
     os_unfair_lock_unlock(&lock);
     return b;
+}
+
+// ---------- Controller: Steam virtual gamepad fallback ----------
+// Some controllers (for example a GameSir T4n Lite on its 2.4 GHz receiver, which appears as a wired Xbox 360 pad)
+// are not reported by GameController. With Steam Input enabled, Steam reads them and publishes a virtual Xbox 360
+// gamepad; its XInput-style reports are parsed here. Only the virtual device is matched, never a physical one.
+static uint8_t steam_buf[64];
+static void steam_report(void *ctx, IOReturn res, void *sender, IOHIDReportType type, uint32_t id, uint8_t *rep, CFIndex len) {
+    if (len < 14 || rep[0] != 0x00 || rep[1] != 0x14) return;
+    uint8_t out[28], b1 = rep[3] & 0x03;  // LB, RB
+    memset(out, 0, sizeof out);
+    out[0] = rep[2];                      // D-pad, Start, Back, L3, R3: same bits as the engine
+    b1 |= (rep[3] & 0xF0) >> 2;           // A, B, X, Y
+    float lt = rep[4] / 255.0f, rt = rep[5] / 255.0f;
+    if (rep[4] >= 30) b1 |= 0x40;
+    if (rep[5] >= 30) b1 |= 0x80;
+    out[1] = b1;
+    float f[6] = {0, 0, 0, 0, lt, rt};
+    for (int k = 0; k < 4; k++) f[k] = axis((int16_t)(rep[6 + 2 * k] | rep[7 + 2 * k] << 8) / 32767.0f);
+    f[1] = -f[1];  // the virtual device reports down as positive, the game expects up
+    f[3] = -f[3];
+    memcpy(out + 4, f, sizeof f);
+    os_unfair_lock_lock(&lock);
+    for (int i = 0; i < PAD_MAX; i++) {
+        if (!pad[i].live || pad[i].held || !pad[i].steam) continue;
+        memcpy(pad[i].snap, out, 28);
+        if (any_input(out)) pad[i].last = CFAbsoluteTimeGetCurrent();
+    }
+    os_unfair_lock_unlock(&lock);
+}
+static void steam_attached(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    IOReturn o = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
+    IOHIDDeviceRegisterInputReportCallback(dev, steam_buf, sizeof steam_buf, steam_report, NULL);
+    atomic_store(&steam_present, true);
+    say(tr("Steam virtual gamepad connected (open 0x%x)"), o);
+    rescan();
+}
+static void steam_removed(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
+    atomic_store(&steam_present, false);
+    say(tr("Steam virtual gamepad disconnected"));
+    rescan();
+}
+static void steam_start(void) {
+    IOHIDManagerRef m = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+    IOHIDManagerSetDeviceMatching(m, (__bridge CFDictionaryRef)@{@(kIOHIDVendorIDKey): @0x045E,
+        @(kIOHIDProductIDKey): @0x028E, @(kIOHIDTransportKey): @"Virtual"});
+    IOHIDManagerRegisterDeviceMatchingCallback(m, steam_attached, NULL);
+    IOHIDManagerRegisterDeviceRemovalCallback(m, steam_removed, NULL);
+    IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
+    IOReturn r = IOHIDManagerOpen(m, kIOHIDOptionsTypeNone);
+    if (r != kIOReturnSuccess) say(tr("HID: manager did not open (0x%x), fallback unavailable"), r);
 }
 
 // ---------- Controller mode ----------
@@ -1899,6 +1966,7 @@ __attribute__((constructor)) static void start(void) {
                                                          queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { rescan(); }];
         rescan();
         hid_start();
+        steam_start();
         players_start();
         // In controller mode with the cursor hidden for good, mouse and trackpad events are dropped: otherwise the
         // game highlights elements under the hidden cursor. With the other settings they pass and show the cursor.
