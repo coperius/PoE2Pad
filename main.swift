@@ -398,6 +398,7 @@ final class Pad: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // HID fallback detection: after sleep the controller reconnects over Bluetooth and GameController sometimes
     // never reports it, while the HID device is visible.
     var hidName: String?
+    var hidIsXbox = false
     var hidMgr: IOHIDManager?
     // Controller rows at the top of the menu, one per connected controller: the type icon (PlayStation, Xbox, otherwise
     // a generic controller: macOS has no Nintendo symbol) and bold name; below it (macOS 14.4 and later) the type and
@@ -427,9 +428,13 @@ final class Pad: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let icon = pc.contains("DualSense") || pc.contains("DualShock") ? "logo.playstation" : pc.contains("Xbox") ? "logo.xbox" : "gamecontroller.fill"
             return (name, info, icon)
         }
-        // The Pro Controller read over HID: GameController sometimes does not report it after a Bluetooth reconnect.
-        if let h = hidName, !gcs.contains(where: { $0.productCategory.contains("Pro Controller") }) {
-            rows.append((h, [L("read directly over HID")] + [playerLabel("Switch Pro Controller")].compactMap { $0 }, "gamecontroller.fill"))
+        // Pro Controller or Xbox Wireless Controller read over HID when GameController does not report it.
+        if let h = hidName {
+            if hidIsXbox && !gcs.contains(where: { $0.productCategory.contains("Xbox") }) {
+                rows.append((h, [L("read directly over HID")] + [playerLabel("Xbox Wireless Controller")].compactMap { $0 }, "logo.xbox"))
+            } else if !hidIsXbox && !gcs.contains(where: { $0.productCategory.contains("Pro Controller") }) {
+                rows.append((h, [L("read directly over HID")] + [playerLabel("Switch Pro Controller")].compactMap { $0 }, "gamecontroller.fill"))
+            }
         }
         padCount = rows.count
         if rows.isEmpty { rows = [(L("Controller not found"), [L("Connect a controller via Bluetooth or USB")], "gamecontroller")] }
@@ -476,16 +481,24 @@ final class Pad: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func setupHID() {
         let m = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-        IOHIDManagerSetDeviceMatching(m, [kIOHIDVendorIDKey: 0x057E, kIOHIDProductIDKey: 0x2009] as CFDictionary)
+        let matches: [[String: Any]] = [
+            [kIOHIDVendorIDKey: 0x057E, kIOHIDProductIDKey: 0x2009],
+            [kIOHIDVendorIDKey: 0x045E, kIOHIDProductIDKey: 0x0B4F, kIOHIDDeviceUsagePageKey: 0x01, kIOHIDDeviceUsageKey: 0x05]
+        ]
+        IOHIDManagerSetDeviceMatchingMultiple(m, matches as CFArray)
         let me = Unmanaged.passUnretained(self).toOpaque()
         IOHIDManagerRegisterDeviceMatchingCallback(m, { ctx, _, _, dev in
             let s = Unmanaged<Pad>.fromOpaque(ctx!).takeUnretainedValue()
-            s.hidName = (IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String) ?? "Pro Controller"
+            let vid = (IOHIDDeviceGetProperty(dev, kIOHIDVendorIDKey as CFString) as? Int) ?? 0
+            s.hidIsXbox = (vid == 0x045E)
+            s.hidName = (IOHIDDeviceGetProperty(dev, kIOHIDProductKey as CFString) as? String)
+                ?? (s.hidIsXbox ? "Xbox Wireless Controller" : "Pro Controller")
             s.updateMenu()
         }, me)
         IOHIDManagerRegisterDeviceRemovalCallback(m, { ctx, _, _, _ in
             let s = Unmanaged<Pad>.fromOpaque(ctx!).takeUnretainedValue()
             s.hidName = nil
+            s.hidIsXbox = false
             s.updateMenu()
         }, me)
         IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)

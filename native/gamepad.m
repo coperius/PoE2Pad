@@ -240,7 +240,9 @@ static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic bool present;      // at least one controller is connected
 static _Atomic bool exposed;      // the game sees the controllers (set on the main thread)
 static _Atomic bool gc_pro;          // GameController reports a Pro Controller
-static _Atomic bool hid_present;     // the Pro Controller's HID device is present (fallback)
+static _Atomic bool gc_xbox;         // GameController reports an Xbox Controller
+static _Atomic bool hid_present;     // HID fallback device is present
+static _Atomic bool hid_is_xbox;     // HID fallback device is Xbox (0x045E:0x0B4F)
 
 static float axis(float v) { return (v > DEAD || v < -DEAD) ? (v > 1 ? 1 : v < -1 ? -1 : v) : 0; }
 
@@ -313,14 +315,17 @@ static int free_slot(const char *model) {  // under lock: the controller's previ
 }
 static void rescan(void) {
     NSMutableArray<GCController *> *now = [NSMutableArray array];
-    bool pro = false;
+    bool pro = false, xbox = false;
     for (GCController *c in GCController.controllers) {
         if (!c.extendedGamepad || now.count == PAD_MAX) continue;
         [now addObject:c];
         pro |= [c.productCategory containsString:@"Pro Controller"];
+        xbox |= [c.productCategory containsString:@"Xbox"];
     }
-    bool hid = !pro && now.count < PAD_MAX && atomic_load(&hid_present);
+    bool use_xbox_hid = atomic_load(&hid_is_xbox);
+    bool hid = !(use_xbox_hid ? xbox : pro) && now.count < PAD_MAX && atomic_load(&hid_present);
     atomic_store(&gc_pro, pro);
+    atomic_store(&gc_xbox, xbox);
     pad_t gone[PAD_MAX];
     int ngone = 0;
     NSMutableArray<GCController *> *added = [NSMutableArray array];
@@ -349,16 +354,16 @@ static void rescan(void) {
     }
     // Switching a Pro Controller off, GameController reports it gone before its HID device is: no fallback for 2 s, then
     // check again, otherwise the fallback picks up the controller being switched off.
-    bool recheck = hid && CFAbsoluteTimeGetCurrent() - pro_gone_at < 2;
+    bool recheck = hid && !use_xbox_hid && CFAbsoluteTimeGetCurrent() - pro_gone_at < 2;
     if (recheck) hid = false;
     bool hid_new = false;
     if (hid) {
         bool known = false;
         for (int i = 0; i < PAD_MAX; i++) known |= pad[i].live && !pad[i].held && !pad[i].gc;
-        int i = known ? -1 : free_slot("Switch Pro Controller");  // the model name GameController gives it
+        int i = known ? -1 : free_slot(use_xbox_hid ? "Xbox Wireless Controller" : "Switch Pro Controller");
         if (i >= 0) {
             pad[i] = (pad_t){.live = true, .type = 1};
-            snprintf(pad[i].name, sizeof pad[i].name, "Pro Controller (HID)");
+            snprintf(pad[i].name, sizeof pad[i].name, use_xbox_hid ? "Xbox Wireless Controller (HID)" : "Pro Controller (HID)");
             hid_new = true;
         }
     }
@@ -418,21 +423,96 @@ static void hid_report(void *ctx, IOReturn res, void *sender, IOHIDReportType ty
     memcpy(out + 4, f, sizeof f);
     store(NULL, out);
 }
+static struct {
+    float lx, ly, rx, ry, lt, rt;
+    uint32_t btns;
+    uint8_t hat;
+} xbox_st;
+
+static void xbox_flush(void) {
+    uint8_t out[28];
+    memset(out, 0, sizeof out);
+    uint8_t b0 = 0, b1 = 0;
+    uint8_t h = xbox_st.hat;
+    if (h == 1 || h == 2 || h == 8) b0 |= 1;  // up
+    if (h == 4 || h == 5 || h == 6) b0 |= 2;  // down
+    if (h == 6 || h == 7 || h == 8) b0 |= 4;  // left
+    if (h == 2 || h == 3 || h == 4) b0 |= 8;  // right
+    uint32_t btn = xbox_st.btns;
+    if (btn & (1u << 12)) b0 |= 0x10;  // Menu/Start
+    if (btn & (1u << 11)) b0 |= 0x20;  // View/Back
+    if (btn & (1u << 14)) b0 |= 0x40;  // L3
+    if (btn & (1u << 15)) b0 |= 0x80;  // R3
+    if (btn & (1u << 7))  b1 |= 1;     // LB
+    if (btn & (1u << 8))  b1 |= 2;     // RB
+    if (btn & (1u << 1))  b1 |= 4;     // A
+    if (btn & (1u << 2))  b1 |= 8;     // B
+    if (btn & (1u << 4))  b1 |= 0x10;  // X
+    if (btn & (1u << 5))  b1 |= 0x20;  // Y
+    if (xbox_st.lt >= 30.0f / 255) b1 |= 0x40;
+    if (xbox_st.rt >= 30.0f / 255) b1 |= 0x80;
+    out[0] = b0;
+    out[1] = b1;
+    float f[6] = {axis(xbox_st.lx), axis(xbox_st.ly), axis(xbox_st.rx), axis(xbox_st.ry), xbox_st.lt, xbox_st.rt};
+    memcpy(out + 4, f, sizeof f);
+    store(NULL, out);
+}
+
+static void hid_xbox_value(void *ctx, IOReturn res, void *sender, IOHIDValueRef val) {
+    if (atomic_load(&gc_xbox)) return;
+    IOHIDElementRef el = IOHIDValueGetElement(val);
+    uint32_t page = IOHIDElementGetUsagePage(el);
+    uint32_t usage = IOHIDElementGetUsage(el);
+    CFIndex v = IOHIDValueGetIntegerValue(val);
+    if (page == 0x01) {
+        if (usage == 0x30) xbox_st.lx = (v - 32768) / 32768.0f;
+        else if (usage == 0x31) xbox_st.ly = -((v - 32768) / 32768.0f);
+        else if (usage == 0x32) xbox_st.rx = (v - 32768) / 32768.0f;
+        else if (usage == 0x35) xbox_st.ry = -((v - 32768) / 32768.0f);
+        else if (usage == 0x39) xbox_st.hat = (uint8_t)v;
+        else return;
+    } else if (page == 0x02) {
+        if (usage == 0xC5) xbox_st.lt = v / 1023.0f;
+        else if (usage == 0xC4) xbox_st.rt = v / 1023.0f;
+        else return;
+    } else if (page == 0x09 && usage >= 1 && usage <= 15) {
+        if (v) xbox_st.btns |= (1u << usage);
+        else xbox_st.btns &= ~(1u << usage);
+    } else {
+        return;
+    }
+    xbox_flush();
+}
+
 static void hid_attached(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
     IOReturn o = IOHIDDeviceOpen(dev, kIOHIDOptionsTypeNone);
-    IOHIDDeviceRegisterInputReportCallback(dev, hid_buf, sizeof hid_buf, hid_report, NULL);
+    NSNumber *vid = (__bridge NSNumber *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDVendorIDKey));
+    bool is_xbox = vid.intValue == 0x045E;
+    atomic_store(&hid_is_xbox, is_xbox);
+    if (is_xbox) {
+        memset(&xbox_st, 0, sizeof xbox_st);
+        IOHIDDeviceRegisterInputValueCallback(dev, hid_xbox_value, NULL);
+    } else {
+        IOHIDDeviceRegisterInputReportCallback(dev, hid_buf, sizeof hid_buf, hid_report, NULL);
+    }
     atomic_store(&hid_present, true);
     say(tr("HID: controller connected (open 0x%x)"), o);
     rescan();
 }
 static void hid_removed(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev) {
     atomic_store(&hid_present, false);
+    atomic_store(&hid_is_xbox, false);
+    memset(&xbox_st, 0, sizeof xbox_st);
     say(tr("HID: controller disconnected"));
     rescan();
 }
 static void hid_start(void) {
     IOHIDManagerRef m = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
-    IOHIDManagerSetDeviceMatching(m, (__bridge CFDictionaryRef)@{@(kIOHIDVendorIDKey): @0x057E, @(kIOHIDProductIDKey): @0x2009});
+    NSArray *matches = @[
+        @{@(kIOHIDVendorIDKey): @0x057E, @(kIOHIDProductIDKey): @0x2009},
+        @{@(kIOHIDVendorIDKey): @0x045E, @(kIOHIDProductIDKey): @0x0B4F, @(kIOHIDDeviceUsagePageKey): @0x01, @(kIOHIDDeviceUsageKey): @0x05}
+    ];
+    IOHIDManagerSetDeviceMatchingMultiple(m, (__bridge CFArrayRef)matches);
     IOHIDManagerRegisterDeviceMatchingCallback(m, hid_attached, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(m, hid_removed, NULL);
     IOHIDManagerScheduleWithRunLoop(m, CFRunLoopGetMain(), kCFRunLoopDefaultMode);
